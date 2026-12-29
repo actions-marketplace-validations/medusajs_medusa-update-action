@@ -4,6 +4,7 @@ import { jest, describe, it, expect, beforeEach, beforeAll } from "@jest/globals
 const mockExistsSync = jest.fn<(p: string) => boolean>().mockReturnValue(false);
 const mockReadFileSync = jest.fn().mockReturnValue("");
 const mockReaddirSync = jest.fn<() => import("fs").Dirent[]>().mockReturnValue([]);
+const mockGlobSync = jest.fn<(patterns: string[], options: unknown) => string[]>().mockReturnValue([]);
 
 const mockSetOutput = jest.fn();
 const mockSetFailed = jest.fn();
@@ -15,6 +16,7 @@ jest.unstable_mockModule("fs", () => ({
   existsSync: mockExistsSync,
   readFileSync: mockReadFileSync,
   readdirSync: mockReaddirSync,
+  globSync: mockGlobSync,
   writeFileSync: jest.fn(),
 }));
 
@@ -42,6 +44,7 @@ const pkgWithoutMedusa = JSON.stringify({ dependencies: { express: "^4.0.0" } })
 beforeEach(() => {
   jest.clearAllMocks();
   mockExistsSync.mockReturnValue(false);
+  mockGlobSync.mockReturnValue([]);
 });
 
 describe("detectSetup", () => {
@@ -126,11 +129,105 @@ describe("detectSetup", () => {
       expect(detectSetup(ROOT, "packages")?.medusaPkgPaths).toContain(`${ROOT}/packages/backend/package.json`);
     });
 
+    it("includes the monorepo root package.json when it has @medusajs/* dev tooling", () => {
+      mockExistsSync.mockImplementation((p) =>
+        [`${ROOT}/pnpm-workspace.yaml`, `${ROOT}/package.json`, `${ROOT}/apps`, `${ROOT}/apps/backend/package.json`].includes(p as string)
+      );
+      mockReaddirSync.mockReturnValue([{ name: "backend", isDirectory: () => true } as unknown as import("fs").Dirent]);
+      mockReadFileSync.mockImplementation((p) =>
+        p === `${ROOT}/package.json`
+          ? JSON.stringify({ devDependencies: { "@medusajs/eslint-plugin": "^2.20.0" } })
+          : pkgWithMedusa
+      );
+
+      expect(detectSetup(ROOT, "apps")?.medusaPkgPaths).toEqual([
+        `${ROOT}/apps/backend/package.json`,
+        `${ROOT}/package.json`,
+      ]);
+    });
+
+    it("excludes the monorepo root package.json when it has no medusa deps", () => {
+      mockExistsSync.mockImplementation((p) =>
+        [`${ROOT}/pnpm-workspace.yaml`, `${ROOT}/package.json`, `${ROOT}/apps`, `${ROOT}/apps/backend/package.json`].includes(p as string)
+      );
+      mockReaddirSync.mockReturnValue([{ name: "backend", isDirectory: () => true } as unknown as import("fs").Dirent]);
+      mockReadFileSync.mockImplementation((p) =>
+        p === `${ROOT}/package.json` ? JSON.stringify({ workspaces: ["apps/*"] }) : pkgWithMedusa
+      );
+
+      expect(detectSetup(ROOT, "apps")?.medusaPkgPaths).toEqual([`${ROOT}/apps/backend/package.json`]);
+    });
+
+    it("falls back to the root package.json when the apps directory does not exist", () => {
+      mockExistsSync.mockImplementation((p) =>
+        [`${ROOT}/pnpm-workspace.yaml`, `${ROOT}/package.json`].includes(p as string)
+      );
+      mockReadFileSync.mockReturnValue(
+        JSON.stringify({ devDependencies: { "@medusajs/eslint-plugin": "^2.20.0" } })
+      );
+
+      expect(detectSetup(ROOT, "apps")?.medusaPkgPaths).toEqual([`${ROOT}/package.json`]);
+      expect(mockWarning).toHaveBeenCalledWith(expect.stringContaining("not found"));
+    });
+
     it("calls setFailed and returns null when apps directory does not exist", () => {
       mockExistsSync.mockImplementation((p) => p === `${ROOT}/pnpm-workspace.yaml`);
 
       expect(detectSetup(ROOT, "apps")).toBeNull();
       expect(mockSetFailed).toHaveBeenCalledWith(expect.stringContaining("No package.json files"));
+    });
+  });
+
+  describe("workspace packages", () => {
+    const pnpmWorkspace = "packages:\n  - apps/*\n  - packages/*\n";
+
+    it("includes workspace packages from pnpm-workspace.yaml globs", () => {
+      mockExistsSync.mockImplementation((p) =>
+        [`${ROOT}/pnpm-workspace.yaml`, `${ROOT}/apps`, `${ROOT}/apps/backend/package.json`, `${ROOT}/packages/sdk/package.json`].includes(p as string)
+      );
+      mockReaddirSync.mockReturnValue([{ name: "backend", isDirectory: () => true } as unknown as import("fs").Dirent]);
+      mockGlobSync.mockReturnValue(["apps/backend/package.json", "packages/sdk/package.json"]);
+      mockReadFileSync.mockImplementation((p) =>
+        p === `${ROOT}/pnpm-workspace.yaml` ? pnpmWorkspace : pkgWithMedusa
+      );
+
+      expect(detectSetup(ROOT, "apps")?.medusaPkgPaths).toEqual([
+        `${ROOT}/apps/backend/package.json`,
+        `${ROOT}/packages/sdk/package.json`,
+      ]);
+      expect(mockGlobSync).toHaveBeenCalledWith(
+        ["apps/*/package.json", "packages/*/package.json"],
+        expect.objectContaining({ cwd: ROOT })
+      );
+    });
+
+    it("reads the object form of the package.json workspaces field", () => {
+      mockExistsSync.mockImplementation((p) =>
+        [`${ROOT}/package.json`, `${ROOT}/libs/types/package.json`].includes(p as string)
+      );
+      mockGlobSync.mockReturnValue(["libs/types/package.json"]);
+      mockReadFileSync.mockImplementation((p) =>
+        p === `${ROOT}/package.json` ? JSON.stringify({ workspaces: { packages: ["libs/*"] } }) : pkgWithMedusa
+      );
+
+      expect(detectSetup(ROOT, "apps")?.medusaPkgPaths).toEqual([`${ROOT}/libs/types/package.json`]);
+      expect(mockWarning).not.toHaveBeenCalled();
+    });
+
+    it("skips packages matched by negated workspace globs", () => {
+      mockExistsSync.mockImplementation((p) =>
+        [`${ROOT}/pnpm-workspace.yaml`, `${ROOT}/packages/sdk/package.json`, `${ROOT}/packages/fixtures/package.json`].includes(p as string)
+      );
+      mockGlobSync.mockImplementation((patterns) =>
+        patterns[0] === "packages/fixtures/package.json"
+          ? ["packages/fixtures/package.json"]
+          : ["packages/fixtures/package.json", "packages/sdk/package.json"]
+      );
+      mockReadFileSync.mockImplementation((p) =>
+        p === `${ROOT}/pnpm-workspace.yaml` ? "packages:\n  - packages/*\n  - '!packages/fixtures'\n" : pkgWithMedusa
+      );
+
+      expect(detectSetup(ROOT, "apps")?.medusaPkgPaths).toEqual([`${ROOT}/packages/sdk/package.json`]);
     });
   });
 

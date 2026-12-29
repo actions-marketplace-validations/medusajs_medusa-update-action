@@ -12,6 +12,10 @@ inputs:
     description: "Anthropic API key to enable Claude Code for auto-fixing build errors and implementing breaking changes (optional)"
     required: false
     default: ""
+  claude-model:
+    description: "Claude model used by Claude Code when anthropic-api-key is set"
+    required: false
+    default: "claude-sonnet-4-6"
   base-branch:
     description: "Base branch for the PR"
     required: false
@@ -40,6 +44,14 @@ inputs:
     description: "Specific @medusajs/* version to update to (e.g. 2.5.0). Defaults to the latest available version."
     required: false
     default: ""
+  install-retries:
+    description: "Number of times to retry the package install if it fails, e.g. when a just-published release hasn't propagated yet or is blocked by a package manager's minimum release age"
+    required: false
+    default: "5"
+  install-retry-delay:
+    description: "Seconds to wait between install retries"
+    required: false
+    default: "60"
 
 outputs:
   pr-url:
@@ -85,6 +97,8 @@ runs:
         APPS_DIRECTORY: ${{ inputs.apps-directory }}
         BRANCH_PREFIX: ${{ inputs.branch-prefix }}
         TARGET_VERSION: ${{ inputs.target-version }}
+        INSTALL_RETRIES: ${{ inputs.install-retries }}
+        INSTALL_RETRY_DELAY: ${{ inputs.install-retry-delay }}
         GH_TOKEN: ${{ inputs.create-pr != 'false' && inputs.github-token || '' }}
       run: ${{ github.action_path }}/node_modules/.bin/tsx ${{ github.action_path }}/src/index.ts
 
@@ -114,7 +128,7 @@ runs:
         prompt: ${{ steps.claude-prompt.outputs.CLAUDE_PROMPT }}
         allowed_tools: "Read,Write,Edit,Glob,Grep,Bash(npm run *,pnpm run *,yarn *,npx *,ls *,find *,cat *)"
         max_turns: "10"
-        model: claude-sonnet-4-6
+        model: ${{ inputs.claude-model }}
 
     # ── Step 4: Re-run build after Claude ────────────────────────────────
     - name: Setup Node.js (re-run build)
